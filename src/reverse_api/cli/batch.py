@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import socket
@@ -74,6 +75,16 @@ def read_jobs(text: str, prompt: str | None) -> list[Job]:
     return jobs
 
 
+# Nothing refused the run: the site did not answer, so the same run can work later.
+UNREACHABLE = ("dns", "timeout", "site_down")
+
+
+def succeeded(row: dict[str, Any]) -> bool:
+    """Whether a result brought something: a client can be left by a run the site kept out."""
+    nothing = any(isinstance(w, dict) and w.get("code") == "no_items" for w in row.get("warnings") or [])
+    return row.get("status") == "ok" and not nothing and row.get("outcome") not in ("blocked", "unreachable", "not_found", "empty")
+
+
 def finished_jobs(results: str) -> Counter[tuple[str, str, str]]:
     """The jobs an earlier batch succeeded on, with how often; those that failed or never started are not among them."""
     done: Counter[tuple[str, str, str]] = Counter()
@@ -82,7 +93,7 @@ def finished_jobs(results: str) -> Counter[tuple[str, str, str]]:
             row = json.loads(line)
         except ValueError:  # cut short when its batch was killed
             continue
-        if isinstance(row, dict) and row.get("event") == "result" and row.get("status") == "ok" and isinstance(row.get("input"), dict):
+        if isinstance(row, dict) and row.get("event") == "result" and succeeded(row) and isinstance(row.get("input"), dict):
             done[Job(str(row.get("url")), str(row.get("prompt")), row["input"]).key] += 1
     return done
 
@@ -95,11 +106,19 @@ def outcome_of(payload: dict[str, Any]) -> tuple[str, str | None]:
         if payload.get("error_kind") == "budget_exceeded":
             return "budget", payload.get("error")
         # A site that refuses everyone, or has nothing of the kind, leaves no client to write.
-        return (str(said), reason or payload.get("error")) if said in ("blocked", "not_found") else ("error", payload.get("error"))
+        if said not in ("blocked", "not_found"):
+            return "error", payload.get("error")
+        reason = reason or payload.get("error")
+    if said == "blocked" and report.get("blocked_by") in UNREACHABLE:
+        return "unreachable", reason
+    warnings: dict[str, str] = {w["code"]: w["message"] for w in payload.get("warnings") or []}
+    if said == "partial" and "no_items" in warnings:
+        return "empty", reason or warnings["no_items"]
     if said not in (None, "ok"):
         return str(said), reason
-    warnings: dict[str, str] = {w["code"]: w["message"] for w in payload.get("warnings") or []}
     judged = {"no_items": "empty", "browser_failed": "partial", "incomplete_items": "partial", "completeness_unverified": "unverified"}
+    if (report.get("items") or {}).get("complete") is True:
+        del judged["browser_failed"]  # the whole list came without it
     for code, outcome in judged.items():
         if code in warnings:
             return outcome, warnings[code]
@@ -181,7 +200,14 @@ def _cost(payload: dict[str, Any]) -> float | None:
     cost = usage.get("total_cost_usd") if isinstance(usage, dict) else None
     if cost is None and payload.get("error_kind") == "misuse":
         return 0.0  # refused before it started
-    return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+        return None
+    try:
+        amount = float(cost)
+    except OverflowError:
+        return None
+    # Unknown costs consume the held share; an invalid cost must not credit the budget or abort the batch.
+    return amount if math.isfinite(amount) and amount >= 0 else None
 
 
 def _read_payload(path: Path) -> dict[str, Any] | None:
@@ -395,7 +421,7 @@ class Batch:
 
     def summary(self, interrupted: bool) -> dict[str, Any]:
         done = list(self.results.values())
-        ok = sum(1 for r in done if r["status"] == "ok")
+        ok = sum(1 for r in done if succeeded(r))
         return {
             "event": "summary",
             "schema_version": AGENT_JSON_SCHEMA_VERSION,

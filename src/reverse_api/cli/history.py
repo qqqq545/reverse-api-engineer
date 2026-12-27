@@ -59,7 +59,7 @@ def _get_run_details(
     script_dir = _run_dir(Path(script_path).parent if script_path else run_base / folder / run_id, base_dir / folder / run_id)
 
     files = []
-    if script_dir.exists():
+    if script_dir.is_dir():
         files = sorted(f.name for f in script_dir.iterdir() if f.is_file())
 
     local_path = None
@@ -103,6 +103,8 @@ def list_runs(
         runs = [r for r in runs if model.lower() in _text(r.get("model")).lower()]
     if search:
         runs = [r for r in runs if search.lower() in _text(r.get("prompt")).lower()]
+    if limit is not None:
+        runs = runs[:limit]
 
     if not runs:
         if as_json:
@@ -112,9 +114,6 @@ def list_runs(
         else:
             console.print("No matching runs found.")
         return
-
-    if limit is not None:
-        runs = runs[:limit]
 
     base_dir = get_base_output_dir(context.config_manager.get("output_dir"))
     # Only --json shows local_path.
@@ -228,7 +227,7 @@ def show_run(
     details["har_dir_exists"] = har_dir.exists()
     details["messages_path"] = str(messages_path)
     details["messages_path_exists"] = messages_path.exists()
-    details["script_dir_exists"] = script_dir.exists()
+    details["script_dir_exists"] = script_dir.is_dir()
 
     # HAR entry count
     har_entries = None

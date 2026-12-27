@@ -514,6 +514,14 @@ class TestBaseEngineerHelpers:
             eng = self._make_engineer(tmp_path, output_language=language, output_mode="client")
             assert REPORT_CLIENT_VERIFIED_INSTRUCTION not in eng._get_codegen_instructions(), language
 
+    def test_every_client_prints_json_that_check_can_compare(self, tmp_path):
+        for language in ("python", "javascript", "typescript", "go", "java", "csharp", "php", "ruby", "c", "powershell"):
+            eng = self._make_engineer(tmp_path, output_language=language, output_mode="client")
+            instructions = eng._get_codegen_instructions()
+            assert "prints its result on stdout as JSON and nothing else" in instructions, language
+            assert f"run the way `{eng.running.command()}` runs it" in instructions, language
+        assert "stdout as JSON" not in self._make_engineer(tmp_path, output_mode="docs")._get_codegen_instructions()
+
     @pytest.mark.parametrize("language", ["java", "csharp", "php", "ruby", "c"])
     def test_run_command_preserves_posix_shell_quoting(self, tmp_path, monkeypatch, language):
         """Token round-trips alone cannot detect unsafe double-quoted substitutions."""
@@ -798,6 +806,12 @@ class TestSyncFolderNaming:
         eng.names_folder_with_claude = True  # the engines Haiku names a folder for
         return eng
 
+    def test_opening_a_past_session_asks_no_model_for_a_folder_name(self, tmp_path, monkeypatch):
+        eng = self._engineer(tmp_path, monkeypatch)
+        eng.resume_session = "s1"
+        monkeypatch.setattr("reverse_api.engines.syncing.generate_folder_name", lambda *_args, **_kwargs: pytest.fail("this is paid"))
+        assert "jobs" in eng.sync.folder_name()
+
     def test_the_run_starts_before_its_folder_is_named_and_loses_no_file(self, tmp_path, monkeypatch):
         import threading
 
@@ -819,6 +833,7 @@ class TestSyncFolderNaming:
         eng.sync.stop()
 
         assert (tmp_path / "scripts" / "jobs_api" / "api_client.py").read_text() == "print('jobs')\n"
+        assert not asked[0].pop("wanted")(), "the run is over"
         assert eng.sync.watcher is None and asked == [{"sdk": "claude", "show_progress": False}]
         eng.ui.sync_started.assert_called_once_with(str(tmp_path / "scripts" / "jobs_api"))
 
