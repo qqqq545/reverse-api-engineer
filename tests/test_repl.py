@@ -3,6 +3,7 @@
 import asyncio
 import io
 import secrets
+import signal
 import threading
 import time
 from concurrent.futures import Future
@@ -44,21 +45,6 @@ def session():
     view = LedgerView(st, t)
     b = Bridge(view, invalidate=lambda: None, ask_user=lambda spec: Future())
     return st, t, view, b
-
-
-@pytest.fixture
-def app_session(monkeypatch):
-    """A Session on a fake config and history, so commands run without touching ~/.reverse-api."""
-    from reverse_api.repl.app import Session
-
-    config = MagicMock()
-    config.get.side_effect = lambda key, default=None: default
-    history = MagicMock()
-    monkeypatch.setattr(context, "config_manager", config)
-    monkeypatch.setattr(context, "session_manager", history)
-    monkeypatch.setattr(model_choices, "default_model_for_configured_sdk", lambda sdk: "claude-sonnet-5-5")
-    yield Session(), history
-    bridge_mod.activate(None)
 
 
 def pick(st: SessionState, value: str | None) -> None:
@@ -253,6 +239,42 @@ class TestLedgerUI:
         assert "File created successfully" not in text
         assert st.host == "jobs.ashbyhq.com" and st.client_name == "api_client.py"
         assert st.verb == "writing the client"
+
+    @pytest.mark.parametrize(
+        ("leading", "body", "trailing_newline", "hidden"),
+        [
+            (4, 2, False, 4),
+            (21, 2, False, 21),
+            (3, 10, False, 5),
+            (0, 2, False, 0),
+            (0, 8, False, 0),
+            (0, 8, True, 1),
+        ],
+    )
+    def test_written_code_reports_all_hidden_lines(self, session, leading, body, trailing_newline, hidden):
+        st, t, view, b = session
+        prefix = [f"leading_{i} = {i}" for i in range(leading)]
+        definition = ["def sample():", *(f"    body_{i} = {i}" for i in range(1, body))]
+        source = "\n".join(prefix + definition) + ("\n" if trailing_newline else "")
+        LedgerUI(b).tool_start("Write", {"file_path": "sample.py", "content": source})
+        inline = plain(t)
+        assert st.folded == bool(hidden)
+        assert ("⌃o expand" in "".join(text for _, text in view.bar.status())) == bool(hidden)
+        if hidden:
+            assert f"+{hidden} lines · ctrl+o full output" in inline
+        else:
+            assert "ctrl+o full output" not in inline
+        assert "def sample():" in inline
+        assert all(line not in inline for line in prefix)
+        assert all(line in inline for line in definition[:8])
+        assert all(line not in inline for line in definition[8:])
+
+        console = Console(file=io.StringIO(), width=120, color_system=None)
+        for item in t.full:
+            console.print(item)
+        full = console.file.getvalue()
+        assert all(line in full for line in prefix + definition)
+        assert "ctrl+o full output" not in full
 
     def test_agent_text_is_a_message_and_markup_is_literal(self, session):
         _st, t, view, b = session
@@ -625,6 +647,31 @@ class TestTerminalSafe:
         assert terminal_safe("ok ✔\ufe0f done 👍🏽") == "ok ✔ done 👍"
         assert terminal_safe("plain text, café") == "plain text, café"
 
+    @pytest.mark.parametrize("separator", ["\n", "\r\n", "\t", "\u2028"])
+    def test_flag_removal_keeps_structural_whitespace(self, separator):
+        assert terminal_safe(f"A🇳🇿{separator}B") == f"A{separator}B"
+
+    def test_flags_keep_multiline_session_text_on_separate_rows(self, session):
+        _st, transcript, view, bridge = session
+        view.user("country: NZ 🇳🇿\ncity: Auckland")
+        LedgerUI(bridge).thinking_note("Check country 🇳🇿\nCheck city")
+        view.flush_live()
+        lines = plain(transcript).splitlines()
+        assert any("country: NZ" in line and "city: Auckland" not in line for line in lines)
+        assert any("Check country" in line and "Check city" not in line for line in lines)
+        assert any("city: Auckland" in line for line in lines)
+        assert any("Check city" in line for line in lines)
+
+    def test_flags_keep_fenced_code_lines_separate(self):
+        from reverse_api.repl.opening import AgentMarkdown
+
+        markdown = AgentMarkdown('```python\n# country 🇳🇿\nprint("Auckland")\n```', links=False)
+        fence = next(token for token in markdown.parsed if token.type == "fence")
+        assert fence.content == '# country \nprint("Auckland")\n'
+        buf = io.StringIO()
+        Console(file=buf, width=60, color_system=None).print(markdown)
+        assert not any("# country" in line and 'print("Auckland")' in line for line in buf.getvalue().splitlines())
+
     def test_agent_messages_and_receipts_are_cleaned(self, session):
         _st, t, view, b = session
         ui = LedgerUI(b)
@@ -818,33 +865,12 @@ class TestCommands:
         assert not session.bridge.verified
 
 
-class FakeConfig:
-    """A config_manager over a dict, so settings can be changed and read back."""
-
-    def __init__(self, **values: Any) -> None:
-        from reverse_api.config import DEFAULT_CONFIG
-
-        self.config = {**DEFAULT_CONFIG, **values}
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.config.get(key, default)
-
-    def set(self, key: str, value: Any) -> None:
-        self.config[key] = value
-
-    def update(self, values: dict[str, Any]) -> None:
-        self.config.update(values)
-
-    def load(self) -> None:
-        pass
-
-
 @pytest.fixture
 def settings_session(monkeypatch):
     from reverse_api.repl.app import Session
 
-    config = FakeConfig(sdk="claude", claude_code_model="claude-sonnet-5-5")
-    monkeypatch.setattr(context, "config_manager", config)
+    config = context.config_manager
+    config.update({"sdk": "claude", "claude_code_model": "claude-sonnet-5-5"})
     monkeypatch.setattr(context, "session_manager", MagicMock())
     session = Session()
     session.app = MagicMock()
@@ -873,12 +899,102 @@ class TestSettings:
         p = session.st.picker
         assert p.title.startswith("settings") and p.items[p.index][0] == "sdk"
 
+    def test_a_choice_stays_in_the_session_when_the_file_cannot_be_locked(self, settings_session, config_path, monkeypatch, capsys):
+        from contextlib import nullcontext
+
+        from reverse_api.config import ConfigManager
+        from reverse_api.system import processes
+
+        session, _ = settings_session
+        config_path.write_text('{"sdk": "claude"}', encoding="utf-8")
+        config = ConfigManager(config_path)
+        monkeypatch.setattr(context, "config_manager", config)
+        session.run_command("/settings")
+        pick(session.st, "sdk")
+        with patch.object(processes, "held_lock", return_value=nullcontext(False)):
+            pick(session.st, "codex")
+
+        assert "kept for this session only" in capsys.readouterr().err
+        assert config_path.read_text(encoding="utf-8") == '{"sdk": "claude"}'
+        assert session.st.sdk == config.get("sdk") == "codex"
+        assert ("sdk", "sdk", "codex") in session.st.picker.items
+        assert "sdk  claude → codex" in plain(session.transcript)
+
+        ConfigManager(config_path).set("isolated", True)
+        pick(session.st, "generate_cli")
+        assert session.st.sdk == "codex"
+        assert config.get("isolated") is True
+        saved = ConfigManager(config_path)
+        assert saved.get("sdk") == "claude" and saved.get("generate_cli") is True
+
     def test_a_toggle_flips_at_once(self, settings_session):
         session, config = settings_session
         session.run_command("/settings")
         pick(session.st, "real_time_sync")
         assert config.get("real_time_sync") is False and "real-time sync  on → off" in plain(session.transcript)
         assert session.st.picker.title.startswith("settings")
+
+    @pytest.mark.parametrize("failure", ["lock", "replace"])
+    def test_hiding_stays_on_when_saving_fails(self, settings_session, capsys, failure):
+        from contextlib import nullcontext
+
+        from reverse_api.config import ConfigManager
+        from reverse_api.privacy import run as privacy
+
+        session, config = settings_session
+        config.set("hide_credentials", False)
+        session.run_command("/settings")
+        lock = patch("reverse_api.system.processes.held_lock", return_value=nullcontext(False))
+        replace = patch("reverse_api.config.os.replace", side_effect=PermissionError())
+        with lock if failure == "lock" else replace:
+            pick(session.st, "hide_credentials")
+        assert "Credential hiding is on for this session only" in capsys.readouterr().err
+        pick(session.st, "generate_cli")
+        assert privacy.wanted(config) and not privacy.wanted(ConfigManager(config.config_path))
+        assert ("hide_credentials", "hide credentials from the model", "on") in session.st.picker.items
+
+    def test_a_failed_save_cannot_turn_hiding_off(self, settings_session, capsys):
+        from contextlib import nullcontext
+
+        from reverse_api.privacy import run as privacy
+
+        session, config = settings_session
+        session.run_command("/settings")
+        with patch("reverse_api.system.processes.held_lock", return_value=nullcontext(False)):
+            pick(session.st, "hide_credentials")
+        assert "hide_credentials" in capsys.readouterr().err
+        assert privacy.wanted(config)
+
+    def test_hiding_the_credentials_turns_off_and_on(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        assert ("hide_credentials", "hide credentials from the model", "on") in session.st.picker.items
+        pick(session.st, "hide_credentials")
+        assert config.get("hide_credentials") is False
+        pick(session.st, "hide_credentials")
+        assert config.get("hide_credentials") is True
+        config.set("hide_credentials", "no")  # only false shows them, so the list says on
+        pick(session.st, "hide_credentials")
+        assert config.get("hide_credentials") is False
+
+    @pytest.mark.parametrize("saved", [True, False])
+    def test_show_credentials_holds_until_the_setting_is_changed(self, settings_session, monkeypatch, saved):
+        from reverse_api.privacy import run as privacy
+
+        session, config = settings_session
+        monkeypatch.setattr(privacy, "_shown", False)
+        config.set("hide_credentials", saved)
+        cli_start.choose_credentials(True)
+        session.run_command("/settings")
+        assert ("hide_credentials", "hide credentials from the model", "off · --show-credentials") in session.st.picker.items
+        pick(session.st, "sdk")
+        pick(session.st, "codex")
+        assert not privacy.wanted(config)
+        pick(session.st, "hide_credentials")
+        assert privacy.wanted(config) and config.get("hide_credentials") is True
+        assert "hide credentials from the model  off · --show-credentials → on" in plain(session.transcript)
+        pick(session.st, "hide_credentials")
+        assert not privacy.wanted(config) and ("hide_credentials", "hide credentials from the model", "off") in session.st.picker.items
 
     def test_enter_on_an_empty_bar_keeps_a_custom_model(self, settings_session):
         session, config = settings_session
@@ -906,6 +1022,18 @@ class TestSettings:
         session.buf.text = "gpt-4.1-mini"
         session.menus.choose()
         assert config.get("copilot_model") == "gpt-4.1-mini" and session.buf.text == ""
+
+    def test_a_file_cannot_replace_the_saved_output_folder(self, settings_session, tmp_path):
+        session, config = settings_session
+        config.set("output_dir", str(tmp_path))
+        file = tmp_path / "file"
+        file.touch()
+        session.run_command("/settings")
+        pick(session.st, "output_dir")
+        session.buf.text = str(file)
+        session.menus.choose()
+        assert config.get("output_dir") == str(tmp_path)
+        assert "not saved" in plain(session.transcript)
 
     def test_the_default_output_directory_is_none(self, settings_session):
         session, config = settings_session
@@ -1229,6 +1357,25 @@ class TestSettings:
         assert config.get("codex_model") == "gpt-6-astra" and config.get("codex_effort") is None
         assert "gpt-6-astra offers no ultra" in plain(session.transcript)
 
+    def test_a_codex_model_change_only_resets_the_effort_for_this_session(self, settings_session, inline_threads, monkeypatch):
+        import json
+
+        from reverse_api.engines import effort
+
+        monkeypatch.setattr("reverse_api.engines.codex.engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        session, cfg = settings_session
+        cfg.update({"sdk": "codex", "codex_effort": "high"})
+        effort.choose("codex", "ultra")
+        session.preferences.reload_settings()
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        pick(session.st, "gpt-6-astra")
+        assert session.st.codex_effort is None and cfg.get("codex_effort") is None
+        assert json.loads(cfg.config_path.read_text())["codex_effort"] == "high"
+        pick(session.st, "codex_effort")
+        pick(session.st, "")
+        assert json.loads(cfg.config_path.read_text())["codex_effort"] is None
+
     def test_a_codex_run_shows_its_effort_on_the_card(self, settings_session):
         session, config = settings_session
         config.update({"sdk": "codex", "codex_effort": "xhigh"})
@@ -1315,6 +1462,44 @@ def test_a_long_step_stays_on_one_line_at_any_width(session, monkeypatch):
         assert len(lines) == 1 and len(lines[0]) <= cols, (cols, lines)
 
 
+@pytest.mark.parametrize("cols", [60, 80, 140])
+@pytest.mark.parametrize("pattern", ["中文搜索" * 20, "find " + "中文搜索" * 18])
+def test_wide_tool_step_stays_on_one_line(session, monkeypatch, cols, pattern):
+    from rich.cells import cell_len
+
+    from reverse_api.repl import transcript, view
+
+    _st, t, _view, b = session
+    monkeypatch.setattr(view, "width", lambda: cols)
+    monkeypatch.setattr(transcript, "width", lambda: cols)
+    LedgerUI(b).tool_start("Grep", {"pattern": pattern})
+    lines = [line for line in plain(t).splitlines() if line.strip()]
+    assert len(lines) == 1 and cell_len(lines[0]) <= cols, (cols, lines)
+    assert "中文搜索" in lines[0] and lines[0].endswith("…")
+
+
+def test_short_step_and_truncated_wide_step_link(session, tmp_path, monkeypatch):
+    from rich.cells import cell_len
+
+    from reverse_api.repl import transcript, view
+
+    _st, t, ledger, b = session
+    monkeypatch.setattr(view, "width", lambda: 60)
+    monkeypatch.setattr(transcript, "width", lambda: 60)
+    LedgerUI(b).tool_start("Grep", {"pattern": "中文搜索"})
+    assert plain(t).rstrip().endswith("中文搜索")
+    t.clear()
+    opened = []
+    t.on_link = opened.append
+    path = tmp_path / ("中文文件" * 15 + ".py")
+    ledger.step("read", path.name, "read", path=path)
+    rows = [line for line in plain(t).splitlines() if line.strip()]
+    assert len(rows) == 1 and cell_len(rows[0]) <= 60 and rows[0].endswith("…")
+    handler = next(fragment[2] for line in t.lines() for fragment in line if len(fragment) == 3)
+    handler(MagicMock(event_type=MouseEventType.MOUSE_UP))
+    assert opened == [path.as_uri()]
+
+
 def test_an_engineer_run_in_the_session_names_only_its_copy(session, tmp_path, monkeypatch):
 
     _st, t, _view, b = session
@@ -1340,33 +1525,6 @@ def test_an_engineer_run_in_the_session_names_only_its_copy(session, tmp_path, m
     joined = "".join(line.strip() for line in plain(t).splitlines())
     assert joined.startswith("copied to") and joined.endswith(str(Path("scripts") / "quotes"))
     assert (tmp_path / "scripts" / "quotes" / "api_client.py").exists()
-
-
-@pytest.mark.parametrize("sync", [False, True])
-def test_a_documentation_run_in_the_session_says_it_is_ready(session, tmp_path, monkeypatch, sync):
-
-    _st, t, _view, b = session
-    out, har = tmp_path / "out", tmp_path / "har"
-    out.mkdir()
-    har.mkdir()
-    (out / "openapi.yaml").write_text("openapi: 3.1.0\n")
-    (har / "recording.har").write_text("{}")
-    monkeypatch.chdir(tmp_path)
-    history = MagicMock()
-    history.get_run.return_value = {"prompt": "quotes", "paths": {"har_dir": str(har)}}
-    config = MagicMock()
-    config.get.side_effect = lambda key, default=None: {"real_time_sync": sync}.get(key, default)
-    printed = io.StringIO()
-    monkeypatch.setattr(context, "session_manager", history)
-    monkeypatch.setattr(context, "config_manager", config)
-    monkeypatch.setattr(engineering, "generate_folder_name", lambda prompt, **_: "quotes")
-    monkeypatch.setattr(engineering, "console", Console(file=printed))
-    monkeypatch.setattr(bridge_mod, "_bridge", b)
-    with patch("reverse_api.engines.runner.run_reverse_engineering", return_value={"script_path": str(out / "openapi.yaml"), "usage": {}}):
-        cli_runs.run_engineer("a1", output_mode="docs")
-    text = plain(t)
-    assert printed.getvalue() == "" and "openapi.yaml documentation ready" in text
-    assert ("copied to" in text) is not sync
 
 
 def test_a_long_workspace_path_wraps_under_itself(session, monkeypatch):
@@ -1514,6 +1672,31 @@ class TestRunLifecycle:
         work.assert_called_once()
         assert "interrupted" not in plain(session.transcript)
         assert session.st.queue == ["add pagination"], "it goes to the session picked last"
+
+    @pytest.mark.parametrize("failure", ["result", "ledger", "exception", "no result"])
+    def test_a_message_queued_during_a_failed_first_turn_goes_back_to_the_bar(self, app_session, failure):
+        session, _history = app_session
+        session.loop = Loop()
+
+        def first():
+            if failure == "no result":
+                session.bridge.ui().header("r1", "jobs")
+            session.submit("add pagination")
+            if failure == "exception":
+                raise RuntimeError("connection lost")
+            if failure == "ledger":
+                session.bridge.ui().error("connection lost")
+            if failure == "result":
+                return {"error": "connection lost"}
+            return None
+
+        with patch.object(session, "start") as start:
+            session.launch("jobs", first)
+            session.worker.join(5)
+        start.assert_not_called()
+        assert session.buf.text == "add pagination" and not session.st.run_open
+        if failure != "no result":
+            assert plain(session.transcript).count("connection lost") == 1
 
     def test_a_message_goes_back_to_the_bar_when_its_session_does_not_open(self, app_session):
         session, _history = app_session
@@ -1757,7 +1940,7 @@ class TestRunLifecycle:
         entry.run_session()
         assert closed == [True] and "interrupted" not in plain(session.transcript)
 
-    def test_a_run_that_waits_ends_when_the_session_breaks(self, app_session, monkeypatch):
+    def test_a_run_that_waits_ends_when_the_session_breaks(self, app_session, monkeypatch, capsys):
         from reverse_api.repl import entry
 
         session, _history = app_session
@@ -1774,6 +1957,7 @@ class TestRunLifecycle:
         with pytest.raises(RuntimeError):
             entry.run_session()
         assert told == [None]
+        assert capsys.readouterr().out == "", "a session that breaks does not print its conversation"
 
     def test_the_session_is_over_however_it_ends(self, app_session, monkeypatch):
         from reverse_api.repl import entry
@@ -1946,6 +2130,23 @@ class TestRunLifecycle:
         LedgerUI(b).tool_start("Read", {"file_path": "api_client.py"})
         assert "read" in plain(t) and "api_client.py" in plain(t)
 
+    def test_windows_file_links_become_drive_and_unc_paths(self, monkeypatch, tmp_path):
+        import nturl2path
+
+        from reverse_api.repl import opening
+
+        monkeypatch.setattr(opening.sys, "platform", "win32")
+        monkeypatch.setattr(opening, "url2pathname", nturl2path.url2pathname)
+        assert opening.file_path("file:///C:/Users/test/api_client.py") == "C:\\Users\\test\\api_client.py"
+        assert opening.file_path("file://server/share/api_client.py") == "\\\\server\\share\\api_client.py"
+        opened: list[str] = []
+        monkeypatch.setattr(opening, "installed_editors", lambda: [])
+        monkeypatch.setattr(opening.os, "startfile", opened.append, raising=False)
+        readme = tmp_path / "README.md"
+        readme.touch()
+        assert opening.open_target(str(readme))
+        assert opened == [str(readme.resolve())]
+
 
 class TestResume:
     def _auto(self, tmp_path):
@@ -2052,7 +2253,7 @@ class TestResume:
             "prompt": "cars",
             "mode": "manual",
             "model": None,
-            "sdk_session": {"id": "s-e", "mode": "engineer", "output_dir": "/runs", "output_mode": "docs"},
+            "sdk_session": {"id": "s-e", "mode": "engineer", "output_dir": "/runs"},
         }
         runs = {"a1": agent, "e1": engineer_run, "old": {"run_id": "old", "prompt": "x", "mode": "auto"}}
         history = MagicMock()
@@ -2069,7 +2270,7 @@ class TestResume:
             prompt="jobs", url=None, model="claude-opus-5-5", output_dir="/custom", agent_provider="chrome-mcp", headless=False, resume=agent,
             max_cost=None,
         )
-        engineer.assert_called_once_with("e1", model=None, output_dir="/runs", output_mode="docs", resume=engineer_run, max_cost=None)
+        engineer.assert_called_once_with("e1", model=None, output_dir="/runs", resume=engineer_run, max_cost=None)
 
     def test_run_totals_add_up_across_a_resume(self):
         from reverse_api.runs.records import run_totals as _run_totals
@@ -2201,8 +2402,7 @@ class TestResume:
         from reverse_api.repl.words import user_words
 
         assert user_words("x <mission>all quotes</mission> y") == "all quotes"
-        fields = dict.fromkeys(["har_path", "scripts_dir", "existing_client_guidance", "tag_mode_label", "run_id", "har_parent"], "x")
-        fields |= dict.fromkeys(["existing_label", "messages_path", "is_fresh", "existing_artifact"], "x")
+        fields = dict.fromkeys(["har_path", "scripts_dir", "existing_client_guidance", "run_id", "har_parent", "messages_path", "is_fresh"], "x")
         engineer = load("engineer/user", prompt="all quotes", additional_instructions="", **fields)
         assert user_words(engineer) == "all quotes"
         instructed = load("engineer/user", prompt="all quotes", additional_instructions="\n\nAdditional instructions:\nadd paging", **fields)
@@ -2562,8 +2762,8 @@ class TestEngineerTarget:
 
         monkeypatch.setattr(entry, "Session", lambda: runs)
         monkeypatch.setattr(runs, "run", AsyncMock())
-        monkeypatch.setattr(runs, "wait_for_run", lambda: None)
-        monkeypatch.setattr(runs, "print_transcript", lambda: None)
+        monkeypatch.setattr("reverse_api.repl.leaving.wait_for_run", lambda session, told: None)
+        monkeypatch.setattr(runs, "print_transcript", lambda over=True: None)
         entry.run_session(mode="engineer", target="nba1")
         assert runs.st.engineer_target == ("nba1", "last night's NBA scores")
 
@@ -2738,13 +2938,12 @@ class TestReviewedSession:
         session.run_command("/model")
         assert session.st.picker.items[0][0] == "claude-sonnet-4-6" and session.st.picker.index == 0
 
-    @pytest.mark.parametrize("waiting", [True, False], ids=["waiting for a follow-up", "mid-turn"])
-    def test_a_second_ctrl_c_leaves_without_cutting_the_runs_cleanup_short(self, app_session, waiting):
+    def test_a_second_ctrl_c_leaves_without_cutting_the_runs_cleanup_short(self, app_session):
         session, _history = app_session
         bridge = session.bridge
         bridge.loop, bridge.task = MagicMock(), MagicMock(done=MagicMock(return_value=False))
         session.app = MagicMock()
-        session.st.waiting, session.st.running = waiting, not waiting
+        session.st.running = True
         session.interrupt()
         assert bridge.stopping and not session.app.exit.called
         cancels = bridge.loop.call_soon_threadsafe.call_count
@@ -2753,20 +2952,85 @@ class TestReviewedSession:
         assert bridge.loop.call_soon_threadsafe.call_count == cancels, "the run was not cancelled again"
         assert "still wrapping up" not in plain(session.transcript)
 
-    def test_ctrl_c_while_quitting_stops_waiting_for_the_run(self, app_session):
+    @pytest.mark.parametrize("typed", ["", "half a message"])
+    def test_ctrl_c_leaves_at_once_when_the_agent_is_done(self, app_session, typed):
         session, _history = app_session
-        session.worker = MagicMock(is_alive=MagicMock(return_value=True), join=MagicMock(side_effect=KeyboardInterrupt))
-        try:
-            session.wait_for_run(timeout=5)
-        except KeyboardInterrupt:
-            pytest.fail("the ctrl+c escaped, so the transcript would not print")
+        session.app, session.st.waiting, session.buf.text = MagicMock(), True, typed
+        if typed:
+            session.interrupt()
+            assert session.buf.text == "" and session.st.waiting and not session.app.exit.called
+        session.interrupt()
+        session.app.exit.assert_called_once()
+        assert session.bridge.follow_ups.get_nowait() is None
 
-    def test_quitting_waits_for_the_run_to_wrap_up(self, app_session):
+    @pytest.mark.parametrize("state", ["reopening", "leaving"])
+    def test_ctrl_c_leaves_at_once_when_the_agent_has_nothing_to_do(self, app_session, state):
         session, _history = app_session
-        session.worker = threading.Thread(target=lambda: __import__("time").sleep(0.3))
-        session.worker.start()
-        session.wait_for_run(timeout=5)
-        assert not session.worker.is_alive()
+        session.app, session.st.running, session.buf.text = MagicMock(), True, "half a message"
+        setattr(session.st, state, True)
+        session.bridge.stopping = state == "leaving"
+        session.interrupt()
+        assert session.buf.text == "" and not session.app.exit.called
+        session.interrupt()
+        session.app.exit.assert_called_once()
+
+    def test_the_conversation_is_in_the_terminal_before_the_run_has_closed(self, app_session, monkeypatch, capsys):
+        from reverse_api.repl import entry
+
+        session, _history = app_session
+        session.view.message("here is the client")
+        printed: list[str] = []
+
+        async def left():
+            return None
+
+        def closing(session, told):
+            printed.append(capsys.readouterr().out)
+            session.view.notice("the history is full")
+
+        monkeypatch.setattr(entry, "Session", lambda: session)
+        monkeypatch.setattr(session, "run", left)
+        monkeypatch.setattr("reverse_api.repl.leaving.wait_for_run", closing)
+        entry.run_session()
+        rest = capsys.readouterr().out
+        assert "here is the client" in printed[0] and "here is the client" not in rest and "the history is full" in rest
+
+    def test_an_empty_session_is_printed_once(self, app_session, capsys):
+        session, _history = app_session
+        session.print_transcript()
+        assert capsys.readouterr().out.strip()
+        session.print_transcript()
+        assert capsys.readouterr().out == ""
+
+    def test_what_was_not_printed_yet_is_printed_the_next_time(self, app_session, monkeypatch, capsys):
+        from rich.console import Console
+
+        session, _history = app_session
+        for text in ("one", "two", "three"):
+            session.transcript.add(text)
+        real = Console.print
+
+        def cut(console, *args, **kwargs):
+            if args == ("two",):
+                raise KeyboardInterrupt
+            real(console, *args, **kwargs)
+
+        with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+            patched.setattr(Console, "print", cut)
+            session.print_transcript()
+        first = capsys.readouterr().out
+        session.print_transcript()
+        rest = capsys.readouterr().out
+        assert "one" in first and "one" not in rest and rest.split() == ["two", "three"]
+
+    def test_a_message_still_being_written_is_printed_once(self, app_session, capsys):
+        session, _history = app_session
+        session.view.stream("the whole ans")
+        session.print_transcript(over=False)
+        assert "the whole" not in capsys.readouterr().out
+        session.view.stream_done("the whole answer")
+        session.print_transcript()
+        assert capsys.readouterr().out.count("the whole answer") == 1
 
     def test_a_stopped_engineer_run_reads_as_interrupted(self, app_session):
         session, _history = app_session
@@ -3077,10 +3341,12 @@ def test_an_update_is_only_a_newer_release():
     assert updates.version_key("0.15.0.dev2") > updates.version_key("0.15.0.dev1")
     assert updates.version_key("0.15.0rc1") > updates.version_key("0.15.0rc1.dev1")
     assert updates.version_key("0.15.0.post1") > updates.version_key("0.15.0.post1.dev1") > updates.version_key("0.15.0")
+    assert updates.version_key("0.19.0.post1") > updates.version_key("0.19.0.post0") > updates.version_key("0.19.0.post0.dev1")
+    assert updates.version_key("0.19.0.post0.dev1") > updates.version_key("0.19.0") > updates.version_key("0.19.0rc1.post0")
+    assert updates.version_key("0.19.0rc1.post0") > updates.version_key("0.19.0rc1.post0.dev1") > updates.version_key("0.19.0rc1")
 
 
 def test_a_kill_quits_the_session_like_ctrl_d(app_session):
-    import signal
 
     session, _history = app_session
     loop = MagicMock()
@@ -3088,9 +3354,9 @@ def test_a_kill_quits_the_session_like_ctrl_d(app_session):
         build.return_value.run_async = AsyncMock()
         asyncio.run(session.run())
     handlers = {c.args[0]: c.args[1] for c in loop.add_signal_handler.call_args_list}
-    assert handlers.get(signal.SIGTERM) == session.quit
+    assert handlers.get(signal.SIGTERM) == session.quit_on_kill
     if hasattr(signal, "SIGHUP"):
-        assert handlers.get(signal.SIGHUP) == session.quit
+        assert handlers.get(signal.SIGHUP) == session.quit_on_kill
 
 
 class TestSelection:

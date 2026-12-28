@@ -292,7 +292,10 @@ class LedgerView:
         tint = KIND_TINT.get(kind, PASTEL_OTHER)
         # One line per step: a target that wrapped would start again at the left edge, under the numbers.
         room = max(10, width() - INDENT - 2)
-        target = target if len(target) <= room else target[: room - 1] + "…"
+        # Rich renders in terminal cells, so wide characters must count as more than one.
+        preview = Text(target)
+        preview.truncate(room, overflow="ellipsis")
+        target = preview.plain
         shown = link(target, path) if path else link(target, url) if url else escape(target)
         self.out(f" [{tint}]*[/] [{DIM}]{st.step:02d}[/]  [bold {tint}]{escape(verb):<{VERB_COL}}[/] [{INK_SOFT}]{shown}[/]")
 
@@ -324,10 +327,6 @@ class LedgerView:
             mark = Text.from_markup(f"[{HAIRLINE}]└[/] [{DIM}]{label}[/]")
             self.out(Padding(hanging(mark, Text.from_markup(f"[{INK_SOFT}]{link(str(path), path)}[/]"), len(label) + 2), (0, 0, 0, INDENT)))
 
-    def docs_ready(self, path: Path) -> None:
-        body = Text.from_markup(f"[bold {INK}]{link(path.name, path)}[/] [italic {PINK}]documentation ready[/]")
-        self.out(Padding(hanging(Text("*", style=self.st.accent), body, 1), (0, 0, 0, 1)))
-
     def copied(self, folder: Path) -> None:
         mark = Text("copied to", style=DIM)
         self.out(Padding(hanging(mark, Text.from_markup(f"[{INK_SOFT}]{link(str(folder), folder)}[/]"), len("copied to")), (0, 0, 0, 3)))
@@ -336,14 +335,15 @@ class LedgerView:
         """Written code, previewed from its first definition; ctrl+o shows all of it."""
         total = source.count("\n") + 1
         first = first_definition(source)
-        self.fold(total > CODE_PREVIEW)
+        hidden = total - min(CODE_PREVIEW, max(0, total - first + 1))
+        self.fold(hidden > 0)
         preview = Syntax(
             source, language, theme=CODE_THEME, line_numbers=True, line_range=(first, first + CODE_PREVIEW - 1), background_color="default"
         )
         full = Syntax(source, language, theme=CODE_THEME, line_numbers=True, background_color="default")
         parts: list[RenderableType] = [Padding(preview, (0, 0, 0, INDENT))]
-        if total > CODE_PREVIEW:
-            parts.append(Text.assemble(" " * (INDENT + 2), (f"+{total - CODE_PREVIEW} lines · ctrl+o full output", DIM)))
+        if hidden:
+            parts.append(Text.assemble(" " * (INDENT + 2), (f"+{hidden} lines · ctrl+o full output", DIM)))
         self.out(Group(*parts), Padding(full, (0, 0, 0, INDENT)))
 
     def diff(self, removed: str, added: str, language: str) -> None:
