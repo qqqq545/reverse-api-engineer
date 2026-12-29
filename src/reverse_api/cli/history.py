@@ -17,7 +17,7 @@ from rich.markup import escape
 from ..output.payload import AGENT_JSON_SCHEMA_VERSION, _classify_error, _normalize_usage
 from ..paths import get_base_output_dir, get_messages_path
 from ..runs import context
-from ..runs.clients import skip_sync_path
+from ..runs.clients import history_search_key, skip_sync_path
 from ..runs.session import run_output_dir, run_sdk
 from ..runs.usage import recorded_cost
 from ..system.files import names_another
@@ -168,6 +168,16 @@ def _get_run_details(run: dict, base_dir: Path | None = None, local_copies: Loca
     }
 
 
+def recorded_mode(value: str) -> str:
+    """The mode as history writes it: one that rae records, or one of the saved runs, which other programs may add."""
+    saved = (_text(run.get("mode")) for run in context.session_manager.history)
+    modes = dict.fromkeys(["manual", "auto", "chrome-mcp", "agent-browser", *filter(None, saved)])
+    for mode in modes:
+        if mode.lower() == value.lower():
+            return mode
+    raise click.BadParameter(f"{value!r} is not one of {', '.join(modes)}.")
+
+
 def list_runs(
     as_json: bool,
     full: bool,
@@ -185,9 +195,11 @@ def list_runs(
     if mode:
         runs = [r for r in runs if r.get("mode", "") == mode]
     if model:
-        runs = [r for r in runs if model.lower() in _text(r.get("model")).lower()]
+        needle = history_search_key(model)
+        runs = [r for r in runs if needle in history_search_key(_text(r.get("model")))]
     if search:
-        runs = [r for r in runs if search.lower() in _text(r.get("prompt")).lower()]
+        needle = history_search_key(search)
+        runs = [r for r in runs if needle in history_search_key(_text(r.get("prompt")))]
     if limit is not None:
         runs = runs[:limit]
 

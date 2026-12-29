@@ -2273,7 +2273,7 @@ class TestResume:
         engineer.assert_called_once_with("e1", model=None, output_dir="/runs", resume=engineer_run, max_cost=None)
 
     def test_run_totals_add_up_across_a_resume(self):
-        from reverse_api.runs.records import run_totals as _run_totals
+        from reverse_api.runs.usage import run_totals as _run_totals
 
         before = {"input_tokens": 100, "output_tokens": 10, "estimated_cost_usd": 1.0, "service_tier": "standard"}
         now = {"input_tokens": 50, "output_tokens": 5, "estimated_cost_usd": 0.25}
@@ -2396,6 +2396,16 @@ class TestResume:
         stamps = ["2026-11-01T19:14:19", "2026-11-01T19:16:19", "2026-11-04T10:00:00", "2026-11-04T10:01:00"]
         assert run_duration([{"timestamp": s} for s in stamps]) == 180
         assert run_duration([{"timestamp": "bad"}]) == 0
+
+    def test_a_runs_duration_survives_mixed_timezones_and_out_of_order_stamps(self):
+        from datetime import UTC, datetime, timedelta
+
+        from reverse_api.repl.words import run_durations
+
+        start = datetime(2026, 11, 1, 19, tzinfo=UTC)
+        local = [(start + timedelta(seconds=s)).astimezone().replace(tzinfo=None).isoformat() for s in (0, 90, 180)]
+        stamps = [local[0], "2026-11-01T21:01:00+02:00", "2026-11-01T19:02:00Z", local[1], local[2]]
+        assert run_durations([{"timestamp": s} for s in stamps]) == [0, 60, 120, 120, 180]
 
     def test_the_users_words_come_out_of_each_engines_brief(self):
         from reverse_api.prompts import load
@@ -2708,6 +2718,44 @@ class TestEngineerTarget:
         assert runs.menus.placeholder().startswith("what should change")
         runs.menus.set_mode("agent")
         assert "jobs1" not in self.seam(runs) and runs.menus.placeholder().startswith("describe the API")
+
+    @pytest.mark.parametrize("cols", [60, 80, 120])
+    @pytest.mark.parametrize(
+        "prompt", ["列出所有公开岗位" * 22, "jobs 岗位 Tokyo 東京 " * 20, "list local metadata " * 20], ids=["Chinese", "mixed", "ASCII"]
+    )
+    @pytest.mark.parametrize("run_id", ["jobs1", "jobs1-" + "x" * 58], ids=["short-id", "long-id"])
+    def test_wide_target_prompt_keeps_model_on_the_visible_seam(self, runs, monkeypatch, cols, prompt, run_id):
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.application.current import set_app
+        from prompt_toolkit.input.base import DummyInput
+        from prompt_toolkit.layout import FormattedTextControl, Layout, Window
+        from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+        from prompt_toolkit.layout.screen import Screen, WritePosition
+        from prompt_toolkit.output.base import DummyOutput
+        from prompt_toolkit.utils import get_cwidth
+
+        from reverse_api.paths import is_run_id
+        from reverse_api.repl import bar
+
+        assert is_run_id(run_id)
+        runs.menus.set_mode("engineer")
+        runs.st.engineer_target = (run_id, prompt)
+        monkeypatch.setattr(bar, "width", lambda: cols)
+        window = Window(FormattedTextControl(runs.view.bar.seam), height=1, wrap_lines=False)
+        app = Application(layout=Layout(window), input=DummyInput(), output=DummyOutput())
+        screen = Screen()
+        with set_app(app):
+            window.write_to_screen(screen, MouseHandlers(), WritePosition(0, 0, cols, 1), "", False, None)
+        visible = "".join(screen.data_buffer[0][x].char for x in range(cols))
+        assert "engineer · jobs1" in visible
+        if run_id == "jobs1" or cols == 120:
+            assert f"engineer · {run_id} " in visible
+        else:
+            assert run_id not in visible
+        assert "sonnet 5.5" in visible
+        assert runs.st.engineer_target == (run_id, prompt)
+        assert "…" in visible
+        assert get_cwidth(self.seam(runs)) < cols
 
     def test_engineer_lists_the_runs_with_a_har_and_the_choice_holds_until_a_new_capture(self, runs):
         runs.run_command("/engineer")
@@ -3133,6 +3181,46 @@ class TestReviewedSession:
         assert "filter%5Bstatus%5D=open" in markup
         view.out(markup)
         assert "jobs" in plain(t) and "]=open" not in plain(t)
+
+    @pytest.mark.parametrize(
+        ("url", "expected_target"),
+        [
+            ("https://example.com/search?q=hello world", "https://example.com/search?q=hello%20world"),
+            ("https://example.com/a on red", "https://example.com/a%20on%20red"),
+            ("https://example.com/a\nb", "https://example.com/a%0Ab"),
+            ("https://example.com/a\u00a0bold", "https://example.com/a%C2%A0bold"),
+        ],
+    )
+    def test_links_with_whitespace_stay_clickable_and_unformatted(self, url, expected_target):
+        import io
+
+        from rich.console import Console
+        from rich.text import Text
+
+        from reverse_api.repl.text import link
+
+        buf = io.StringIO()
+        Console(file=buf, force_terminal=True, color_system="truecolor").print(Text.from_markup(link("click", url)), end="")
+        rendered = buf.getvalue()
+        assert f";{expected_target}\x1b\\click\x1b]8;;\x1b\\" in rendered
+        assert "\x1b[1m" not in rendered and "\x1b[41m" not in rendered
+
+    def test_links_encode_control_characters_without_double_encoding(self):
+        import io
+
+        from rich.console import Console
+        from rich.text import Text
+
+        from reverse_api.repl.text import link
+
+        url = "https://example.com/p?a=1%202&x=\x1b\\ok\x07\x9c#top"
+        markup = link("click", url)
+        assert "%1B" in markup and "%07" in markup and "%C2%9C" in markup
+        assert "a=1%202&x=" in markup
+        buf = io.StringIO()
+        Console(file=buf, force_terminal=True, color_system="truecolor").print(Text.from_markup(markup), end="")
+        rendered = buf.getvalue()
+        assert ";https://example.com/p?a=1%202&x=%1B\\ok%07%C2%9C#top\x1b\\click\x1b]8;;\x1b\\" in rendered
 
     def test_reasoning_keeps_dunder_names(self):
         from reverse_api.repl.text import strip_markdown
