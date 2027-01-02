@@ -13,7 +13,7 @@ import pytest
 from reverse_api.runs import context
 from reverse_api.runs.scripts import ScriptChoiceError, SharedVenv, _find_uv, _pip_config_files, choose_script
 from reverse_api.system.node import trusted_which
-from tests.fake_venv import ready_venv
+from tests.fake_venv import failed_client, ready_venv
 
 SCRIPTS = [Path("/runs/scripts/r1/api_client.py"), Path("/runs/scripts/r1/api_client.ts")]
 
@@ -548,7 +548,8 @@ def test_rae_run_hands_the_client_the_filtered_environment(tmp_path, monkeypatch
 @pytest.mark.parametrize(
     ("module", "package"),
     [("jwt", "PyJWT"), ("Crypto.Cipher", "pycryptodome"), ("yaml", "PyYAML"), ("websocket", "websocket-client"), ("httpx", "httpx")]
-    + [("fitz", "PyMuPDF"), ("serial", "pyserial"), ("socketio", "python-socketio")],
+    + [("fitz", "PyMuPDF"), ("serial", "pyserial"), ("socketio", "python-socketio")]
+    + [("dns.resolver", "dnspython"), ("engineio", "python-engineio"), ("execjs", "PyExecJS"), ("grpc", "grpcio"), ("snappy", "python-snappy")],
 )
 @pytest.mark.parametrize("flags", [["--json-stream"], ["--no-interactive"]], ids=["json", "terminal"])
 def test_auto_install_installs_the_package_that_provides_the_module(tmp_path, monkeypatch, flags, module, package):
@@ -561,7 +562,7 @@ def test_auto_install_installs_the_package_that_provides_the_module(tmp_path, mo
         if installs:
             return subprocess.CompletedProcess(cmd, 0, b"jobs\n", b"")
         stderr = f"ModuleNotFoundError: No module named '{module}'"
-        return subprocess.CompletedProcess(cmd, 1, b"", stderr if kwargs.get("text") else stderr.encode())
+        return failed_client(stderr, kwargs) if "stderr" in kwargs else subprocess.CompletedProcess(cmd, 1, b"", stderr.encode())
 
     result, events = run_json(tmp_path, monkeypatch, [*flags, "--auto-install"], run_client=run_client)
 

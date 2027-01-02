@@ -1,6 +1,6 @@
 [project]
 name = "reverse-api-engineer"
-version = "0.20.0"
+version = "0.21.0"
 description = "The agent that turns websites into APIs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -95,6 +95,7 @@ Changelog = "https://github.com/kalil0321/reverse-api-engineer/blob/main/CHANGEL
 
 [project.scripts]
 reverse-api-engineer = "reverse_api.cli:main"
+rae = "reverse_api.cli:main"
 
 [build-system]
 requires = ["hatchling"]
